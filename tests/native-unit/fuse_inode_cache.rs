@@ -1,7 +1,8 @@
 use super::{
     ATTR_TTL, BackingTable, CachedDirCandidates, DirEntryCandidate, ENTRY_TTL, FuseRedirectFs,
-    backing_flags_are_writable, config::FuseRedirectConfig, dir_candidate_cache_key,
-    open_flags_exclude_passthrough,
+    backing_flags_are_writable,
+    config::FuseRedirectConfig,
+    dir_candidate_cache_key, open_flags_exclude_passthrough,
     policy::{OperationKind, RedirectPolicy},
 };
 use fuser::{FileType, FopenFlags};
@@ -157,10 +158,18 @@ fn backing_open_flags_classify_writable_and_append_passthrough_exclusion() {
 
     assert!(!open_flags_exclude_passthrough(libc::O_RDONLY));
     assert!(!open_flags_exclude_passthrough(libc::O_RDWR));
-    assert!(!open_flags_exclude_passthrough(libc::O_CREAT | libc::O_WRONLY));
-    assert!(open_flags_exclude_passthrough(libc::O_WRONLY | libc::O_APPEND));
-    assert!(open_flags_exclude_passthrough(libc::O_RDWR | libc::O_APPEND));
-    assert!(open_flags_exclude_passthrough(libc::O_CREAT | libc::O_WRONLY | libc::O_APPEND));
+    assert!(!open_flags_exclude_passthrough(
+        libc::O_CREAT | libc::O_WRONLY
+    ));
+    assert!(open_flags_exclude_passthrough(
+        libc::O_WRONLY | libc::O_APPEND
+    ));
+    assert!(open_flags_exclude_passthrough(
+        libc::O_RDWR | libc::O_APPEND
+    ));
+    assert!(open_flags_exclude_passthrough(
+        libc::O_CREAT | libc::O_WRONLY | libc::O_APPEND
+    ));
 }
 
 #[test]

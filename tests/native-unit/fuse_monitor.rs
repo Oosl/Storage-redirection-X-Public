@@ -174,7 +174,9 @@ fn monitor_only_and_mapping_only_block_foreign_private_and_zero_width_paths() {
         let policy = RedirectPolicy::new(config).unwrap();
         for rel in blocked_rels {
             assert!(
-                policy.backend_for_relative(rel, OperationKind::Read).is_none(),
+                policy
+                    .backend_for_relative(rel, OperationKind::Read)
+                    .is_none(),
                 "expected ENOENT for {rel} (monitor_only={} mapping_only={})",
                 policy.is_monitor_only,
                 policy.is_mapping_mode_only
@@ -182,7 +184,9 @@ fn monitor_only_and_mapping_only_block_foreign_private_and_zero_width_paths() {
         }
         for rel in allowed_rels {
             assert!(
-                policy.backend_for_relative(rel, OperationKind::Read).is_some(),
+                policy
+                    .backend_for_relative(rel, OperationKind::Read)
+                    .is_some(),
                 "expected accessible for {rel} (monitor_only={} mapping_only={})",
                 policy.is_monitor_only,
                 policy.is_mapping_mode_only

@@ -1141,7 +1141,9 @@ impl RedirectPolicy {
                 self.classify_android_private_storage_path(&resolved_storage_path)
         {
             match private_class {
-                AndroidPrivateClass::BarePrivateRoot { has_ignorable: true }
+                AndroidPrivateClass::BarePrivateRoot {
+                    has_ignorable: true,
+                }
                 | AndroidPrivateClass::PrivatePackage {
                     has_ignorable: true,
                     ..
@@ -2855,12 +2857,9 @@ fn is_android_private_sqlite_relative_path(relative: &str) -> bool {
     {
         return false;
     }
-    parts
-        .next()
-        .is_some_and(|seg1| {
-            seg1.eq_ignore_ascii_case("data")
-                || seg1.eq_ignore_ascii_case("media")
-                || seg1.eq_ignore_ascii_case("obb")
-        })
-        && parts.next().is_some()
+    parts.next().is_some_and(|seg1| {
+        seg1.eq_ignore_ascii_case("data")
+            || seg1.eq_ignore_ascii_case("media")
+            || seg1.eq_ignore_ascii_case("obb")
+    }) && parts.next().is_some()
 }

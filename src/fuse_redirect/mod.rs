@@ -387,7 +387,11 @@ enum DirectorySourceState {
 pub(super) type DirCandidateCacheKey = (u32, u64, String);
 
 pub(super) fn dir_candidate_cache_key(policy: &RedirectPolicy, rel: &str) -> DirCandidateCacheKey {
-    (policy.uid.cast_unsigned(), policy.fingerprint, rel.to_string())
+    (
+        policy.uid.cast_unsigned(),
+        policy.fingerprint,
+        rel.to_string(),
+    )
 }
 
 struct CachedDirCandidates {

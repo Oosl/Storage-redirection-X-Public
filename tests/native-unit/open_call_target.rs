@@ -62,5 +62,8 @@ fn openat_unredirected_absolute_path_keeps_original_dirfd_and_path() {
     );
     assert_eq!(target.dirfd, 42);
     assert_eq!(target.path, orig.as_ptr());
-    assert_eq!(target_path_str(&target), "/storage/emulated/0/Download/../Download/a.bin");
+    assert_eq!(
+        target_path_str(&target),
+        "/storage/emulated/0/Download/../Download/a.bin"
+    );
 }
