@@ -381,7 +381,6 @@ where
     let is_system_writer = hub.with_package_name(policy::is_system_writer_package);
     let mut is_redirected = false;
     let mut final_path: Cow<'_, str> = Cow::Borrowed(path_for_decision.as_ref());
-    let mut should_call_with_absolute = false;
 
     let redirect_result = resolve_open_redirect_path(
         hub,
@@ -402,7 +401,6 @@ where
     if redirect_result.is_redirect() {
         final_path = Cow::Owned(redirect_result.new_path);
         is_redirected = true;
-        should_call_with_absolute = is_relative;
     }
 
     // 「打开前是否已存在」只用于文件监视记录（record_open_result 在监视关闭时立即返回）。
@@ -415,7 +413,7 @@ where
         pathname,
         final_path.as_ref(),
         is_relative,
-        should_call_with_absolute,
+        is_redirected,
     );
 
     runtime::ensure_redirect_parent_directory(
@@ -522,18 +520,14 @@ impl OpenCallTarget {
         pathname: *const c_char,
         final_path: &str,
         _is_relative: bool,
-        should_call_with_absolute: bool,
+        is_redirected: bool,
     ) -> Self {
-        let call_dirfd = if should_call_with_absolute {
-            AT_FDCWD
-        } else {
-            dirfd
-        };
-        // 未重定向时保留原始 dirfd 与相对路径，避免把 dirfd 语义换成绝对路径。
-        if !should_call_with_absolute {
-            return Self::borrowed(call_dirfd, pathname);
+        // 未重定向时保留原始 dirfd 与路径，避免破坏 dirfd 相对语义或改写原始路径。
+        if !is_redirected {
+            return Self::borrowed(dirfd, pathname);
         }
-        Self::from_final_path(call_dirfd, pathname, final_path)
+        // 已重定向的目标均为绝对路径，统一使用 AT_FDCWD 确保 openat/openat2 打开 final_path。
+        Self::from_final_path(AT_FDCWD, pathname, final_path)
     }
 
     fn borrowed(dirfd: c_int, path: *const c_char) -> Self {
@@ -1175,3 +1169,7 @@ mod tests {
         assert!(!openat2_requires_original_dirfd(0x04)); // NO_SYMLINKS
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/native-unit/open_call_target.rs"]
+mod open_call_target_tests;
