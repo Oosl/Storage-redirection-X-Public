@@ -130,7 +130,10 @@ struct FuseState {
     files: HashMap<u64, OpenFile>,
     backings: BackingTable<fuser::BackingId>,
     dirs: HashMap<u64, Arc<[DirEntry]>>,
-    dir_candidate_cache: HashMap<String, CachedDirCandidates>,
+    /// 目录候选缓存按 `(uid, policy_fingerprint, rel)` 分桶：共享宿主会话同时服务多个
+    /// 应用，若只按 `rel` 做键，系统代写或先到应用缓存的 `0/Android/data` 列表会在 TTL 内
+    /// 直接泄漏给其它应用。
+    dir_candidate_cache: HashMap<DirCandidateCacheKey, CachedDirCandidates>,
     dir_candidate_cache_bytes: usize,
     dir_candidate_cache_byte_budget: usize,
     dir_candidate_cache_capacity: usize,
@@ -379,6 +382,12 @@ enum DirectorySourceState {
     Current,
     Changed,
     Missing,
+}
+
+pub(super) type DirCandidateCacheKey = (u32, u64, String);
+
+pub(super) fn dir_candidate_cache_key(policy: &RedirectPolicy, rel: &str) -> DirCandidateCacheKey {
+    (policy.uid.cast_unsigned(), policy.fingerprint, rel.to_string())
 }
 
 struct CachedDirCandidates {

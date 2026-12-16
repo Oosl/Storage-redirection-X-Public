@@ -180,6 +180,7 @@ pub struct DaemonReconcileConfigSnapshot {
     apps: HashMap<String, AppProfile>,
     pub storage_backend_mode: StorageBackendMode,
     pub is_file_monitor_enabled: bool,
+    pub is_fuse_fix_enabled: bool,
 }
 
 impl DaemonReconcileConfigSnapshot {

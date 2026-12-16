@@ -2504,6 +2504,7 @@ fn passthrough_host_config() -> crate::fuse_redirect::FuseRedirectConfig {
         mount_root: Some(storage_root.clone()),
         real_root_override: None,
         is_file_monitor_enabled: false,
+        is_fuse_fix_enabled: true,
         allowed_real_paths: vec![storage_root],
         excluded_real_paths: Vec::new(),
         sandboxed_paths: Vec::new(),

@@ -147,6 +147,10 @@ fn is_same_uid_private_write_path(storage_path: &str, session_uid: i32) -> bool 
 type PackageUidCache = Option<((u64, u64), HashMap<String, i32>)>;
 
 /// 宿主单独缓存 PM 生成的快照，不继承 daemon 使用的共享 UID 锁。
+///
+/// 键按 ASCII 小写存放：Android 共享存储（f2fs/ext4 casefold）对包名大小写不敏感，
+/// 私有路径策略归一化后也会传入折叠后的小写包名（如 `com.eg.android.AlipayGphone`），
+/// 大小写不敏感查表保证混写包名及其同 UID 兄弟进程不会漏判。
 pub(super) fn package_uid(package: &str) -> Option<i32> {
     static CACHE: LazyLock<Mutex<PackageUidCache>> = LazyLock::new(|| Mutex::new(None));
     let meta = std::fs::metadata(module_paths::SYSTEM_WRITER_UIDS_FILE).ok()?;
@@ -164,10 +168,16 @@ pub(super) fn package_uid(package: &str) -> Option<i32> {
         let map = content
             .lines()
             .filter_map(crate::redirect::policy::parse_line)
+            .map(|(name, uid)| (name.to_ascii_lowercase(), uid))
             .collect();
         *guard = Some((version, map));
     }
-    guard.as_ref()?.1.get(package).copied()
+    let map = &guard.as_ref()?.1;
+    if !package.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        map.get(package).copied()
+    } else {
+        map.get(&package.to_ascii_lowercase()).copied()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -331,6 +341,9 @@ pub(super) struct RedirectPolicy {
     /// 监视/直通会话的沙盒 backend 根（该应用私有 sdcard 根）；普通重定向会话为 None。
     pub(super) sandbox_backend_root: Option<PathBuf>,
     pub(super) is_file_monitor_enabled: bool,
+    /// 全局 FuseFixer 零宽防护开关：启用时在宿主 FUSE 会话层拒绝针对 `Android/data`、
+    /// `Android/obb` 及其包目录的 Unicode 默认可忽略码点绕过探测。
+    pub(super) is_fuse_fix_enabled: bool,
     /// 一律拒绝：路径决策全部失败，调用方据此返回 `ENOENT`。
     ///
     /// 只用于宿主共享会话的"未登记 uid"回退——宁可让调用方读不到、写不进，也不能让它
@@ -892,6 +905,7 @@ impl RedirectPolicy {
             is_mapping_mode_only: config.is_mapping_mode_only,
             is_monitor_only: config.is_monitor_only,
             is_file_monitor_enabled: config.is_file_monitor_enabled,
+            is_fuse_fix_enabled: config.is_fuse_fix_enabled,
             deny_all: false,
             is_system_fallback: false,
             fingerprint,
@@ -1117,6 +1131,43 @@ impl RedirectPolicy {
         let resolved_storage_path = paths::normalize(&storage_path);
         let decision = self.backend_decision(&resolved_storage_path, operation);
         let own_mapping_target = decision.own_mapping_target.as_deref();
+        // 普通应用会话的 Android 私有目录隔离与零宽（FuseFixer）防绕过门控：
+        // 宿主 FUSE 以 root 直连 casefold f2fs，绕过了系统 MediaProvider FUSE；
+        // monitor_only 与 mapping_mode_only（含 redirect_root == real_root 的直通形态）
+        // 若不在此显式拒绝，未隔离应用也能直接 stat/ls 其它应用的 Android/data|obb，
+        // 或在路径中插入零宽字符绕过前缀判定。
+        if self.should_enforce_app_private_boundary()
+            && let Some(private_class) =
+                self.classify_android_private_storage_path(&resolved_storage_path)
+        {
+            match private_class {
+                AndroidPrivateClass::BarePrivateRoot { has_ignorable: true }
+                | AndroidPrivateClass::PrivatePackage {
+                    has_ignorable: true,
+                    ..
+                } if self.is_fuse_fix_enabled => {
+                    return None;
+                }
+                AndroidPrivateClass::PrivatePackage { owner_folded, .. }
+                    if !self.is_own_or_same_uid_private_package(&owner_folded) =>
+                {
+                    let explicitly_permitted = self.is_explicitly_permitted_private_path(
+                        &resolved_storage_path,
+                        operation,
+                        &decision,
+                    );
+                    if !explicitly_permitted
+                        && (self.is_monitor_only
+                            || self.is_mapping_mode_only
+                            || decision.kind == BackendKind::Real
+                            || self.redirect_root == self.real_root)
+                    {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
         if own_mapping_target.is_some() {
             // 本应用经自身映射访问了该视图路径：登记交接信号。应用随后通过
             // FileProvider 等机制把该路径交给其它应用时，对方会话可以据此在
@@ -1439,9 +1490,104 @@ impl RedirectPolicy {
         let Some(relative) = paths::relative_child_path(storage_path, &self.storage_root) else {
             return false;
         };
-        self.own_private_roots
-            .iter()
-            .any(|root| paths::matches(root, relative, true))
+        let mut parts = relative.split('/').filter(|part| !part.is_empty());
+        let (Some(seg0), Some(seg1), Some(seg2)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        if paths::strip_default_ignorable_and_casefold(seg0) != "android" {
+            return false;
+        }
+        let category = paths::strip_default_ignorable_and_casefold(seg1);
+        if !matches!(category.as_str(), "data" | "media" | "obb") {
+            return false;
+        }
+        if category != "media"
+            && self.is_fuse_fix_enabled
+            && (paths::has_default_ignorable_code_point(seg0)
+                || paths::has_default_ignorable_code_point(seg1)
+                || paths::has_default_ignorable_code_point(seg2))
+        {
+            return false;
+        }
+        let owner_folded = paths::strip_default_ignorable_and_casefold(seg2);
+        self.is_own_or_same_uid_private_package(&owner_folded)
+    }
+
+    /// 是否应对当前会话执行普通应用的 `Android/data|obb` 私有边界隔离。
+    ///
+    /// 系统回退会话、低 UID（root/shell/system/media_rw）以及系统代写代理
+    /// （MediaProvider/DownloadProvider/MTP/外部存储 provider）保留原生全量可见性。
+    pub(super) fn should_enforce_app_private_boundary(&self) -> bool {
+        self.uid >= ANDROID_APP_UID_START
+            && !self.is_system_fallback
+            && !is_system_write_delegate_session(&self.package_name)
+    }
+
+    /// 判断折叠后的包名是否属于本应用或同 UID 共享组（sharedUserId 兄弟进程）。
+    fn is_own_or_same_uid_private_package(&self, owner_folded: &str) -> bool {
+        if owner_folded.is_empty() {
+            return false;
+        }
+        if !self.package_name.is_empty() && paths::eq_ignore_case(owner_folded, &self.package_name)
+        {
+            return true;
+        }
+        self.uid >= ANDROID_APP_UID_START
+            && package_uid(owner_folded).is_some_and(|app_id| {
+                app_id >= ANDROID_APP_UID_START && app_id % 100000 == self.uid % 100000
+            })
+    }
+
+    /// 按归一化（剥零宽 + casefold）的前 2~3 个路由段分类 Android 私有存储路径。
+    ///
+    /// `has_ignorable` 严格只检查前 2~3 个路由段（`Android`、`data|obb`、`<pkg>`），
+    /// 不检查更深层文件名，避免误伤应用自有目录内含 ZWJ/VS16 的合法 emoji 文件名。
+    fn classify_android_private_storage_path(
+        &self,
+        storage_path: &str,
+    ) -> Option<AndroidPrivateClass> {
+        let relative = paths::relative_child_path(storage_path, &self.storage_root)?;
+        classify_android_private_rel(relative)
+    }
+
+    fn is_explicitly_permitted_private_path(
+        &self,
+        storage_path: &str,
+        operation: OperationKind,
+        decision: &BackendDecision,
+    ) -> bool {
+        decision.own_mapping_target.is_some()
+            || self.matches_any(&self.allowed_real_index, storage_path)
+            || self.matches_any(&self.read_only_excluded_index, storage_path)
+            || (matches!(operation, OperationKind::Read) && decision.is_read_only)
+    }
+
+    /// 判断裸 `Android/data` 或 `Android/obb` 目录在 `opendir` / `access(R_OK|W_OK)`
+    /// 时是否应按原生 MediaProvider 语义返回 `EACCES`。
+    ///
+    /// 零宽变体已由 `resolve_relative` 提前以 `ENOENT` 拒绝；这里只处理干净的裸目录
+    /// 且应用处于 `monitor_only` / `mapping_mode_only` 且未显式配置覆盖规则的场景。
+    pub(super) fn should_deny_bare_private_root_dir_access(&self, rel: &str) -> bool {
+        if !self.should_enforce_app_private_boundary()
+            || (!self.is_monitor_only && !self.is_mapping_mode_only)
+        {
+            return false;
+        }
+        let storage_path = self.storage_path_for_rel(rel);
+        let resolved_storage_path = paths::normalize(&storage_path);
+        if !matches!(
+            self.classify_android_private_storage_path(&resolved_storage_path),
+            Some(AndroidPrivateClass::BarePrivateRoot { .. })
+        ) {
+            return false;
+        }
+        let decision = self.backend_decision(&resolved_storage_path, OperationKind::Read);
+        !self.is_explicitly_permitted_private_path(
+            &resolved_storage_path,
+            OperationKind::Read,
+            &decision,
+        ) && !self.has_real_child_rule(&resolved_storage_path)
     }
 
     /// 目录级短路判定（对齐原生 FuseDaemon「一次枚举」的形态）：
@@ -1454,8 +1600,8 @@ impl RedirectPolicy {
     /// - 规则严格位于父目录之下 → 只有部分子项命中，放弃短路；
     /// - 映射命中父目录（或其祖先）→ 子项按同一映射换算出「映射后端 join 子项名」，
     ///   与父后端 join 一致，允许短路；映射严格位于父目录之下 → 放弃；
-    /// - 父目录本身是某个 `Android/data|media|obb/<pkg>` 的严格前缀 → 子项会跨越
-    ///   私有/公共真实根分流，放弃（父目录在私有根之内或相等则不受影响）；
+    /// - 父目录本身是 `Android`、`Android/data`、`Android/obb` 或某个自有私有根的
+    ///   严格前缀 → 子项会跨越私有/公共根分流或跨应用私有隔离边界，一律放弃；
     /// - 通配规则与文本前缀关系不可靠 → 一律放弃；存储根自身也放弃（条目少）。
     pub(super) fn children_route_uniformly(&self, parent_rel: &str) -> bool {
         if self.deny_all || self.has_wildcard_rules {
@@ -1481,7 +1627,13 @@ impl RedirectPolicy {
         {
             return false;
         }
-        let parent_full = self.full_storage_rel(parent_rel);
+        // 视图根上提后必须先剥 `<user>` 段再与 `own_private_roots` 及私有边界比对；
+        // 直接用 `full_storage_rel` 会保留 `0/` 前缀，导致 `0/Android/data` 误判为可短路，
+        // 把全部其它应用包目录直接暴露给 `mapping_mode_only` / `monitor_only` 的 readdir。
+        let parent_full = self.normalized_full_storage_rel(parent_rel);
+        if is_android_private_boundary_parent_rel(&parent_full) {
+            return false;
+        }
         self.own_private_roots
             .iter()
             .all(|root| !is_strict_subpath(root, &parent_full))
@@ -1489,10 +1641,10 @@ impl RedirectPolicy {
 
     // mapping_mode_only 仍然可能使用覆盖整个共享存储根的 scoped FUSE。
     // 此时若把所有未命中沙盒规则的路径都直接落到 real_root，会绕过系统
-    // MediaProvider 对其它应用 Android/data|media|obb/<pkg> 的可见性隔离。
+    // MediaProvider 对其它应用 Android/data|obb/<pkg> 的可见性隔离。
     // 应用自有私有目录由上层的 is_own_private_storage_path 保持真实落点；
-    // 其它应用的私有目录必须继续走 redirect 后端，使其在目录枚举和显式访问
-    // 中都不会暴露真实文件。
+    // `Android/media` 属于同 user 跨应用共享公共区（见下方 is_shared_media_subtree_path），
+    // 不作为外来私有目录拦截；其它应用的 data/obb 私有目录在解析层拒绝或走隔离后端。
     //
     // 例外：系统代写代理（MediaProvider/DownloadProvider/MTP/外部存储 provider）
     // 本来就是平台写其它应用私有目录的受信通道——HyperOS 商店下载即依赖
@@ -1501,14 +1653,11 @@ impl RedirectPolicy {
     // 读真实路径永远落空，`error=3` 无限重下）。代写会话的外来私有路径按
     // 真实落点解析，保持与原生 MediaProvider FUSE 一致的语义。
     fn is_foreign_private_storage_path(&self, storage_path: &str) -> bool {
-        let Some(relative) = paths::relative_child_path(storage_path, &self.storage_root) else {
-            return false;
-        };
-        let mut parts = relative.split('/').filter(|part| !part.is_empty());
-        let Ok(["Android", "data" | "media" | "obb", package_name]) = parts.next_chunk() else {
-            return false;
-        };
-        !paths::eq_ignore_case(package_name, &self.package_name)
+        matches!(
+            self.classify_android_private_storage_path(storage_path),
+            Some(AndroidPrivateClass::PrivatePackage { owner_folded, .. })
+                if !self.is_own_or_same_uid_private_package(&owner_folded)
+        )
     }
 
     /// `Android` 与 `Android/media` 子树在原生语义下是**同 user 内跨应用共享**的公共区。
@@ -1534,14 +1683,14 @@ impl RedirectPolicy {
         let Some(android) = parts.next() else {
             return false;
         };
-        if !paths::eq_ignore_case(android, "Android") {
+        if paths::strip_default_ignorable_and_casefold(android) != "android" {
             return false;
         }
         match parts.next() {
             // `Android` 这一层本身是普通目录（原型 1023:1023 02771，列举 data/media/obb）。
             // 留在沙盒里会让它显示成沙盒属性（真机实测 10284:1078 02770）。
             None => true,
-            Some(category) => paths::eq_ignore_case(category, "media"),
+            Some(category) => paths::strip_default_ignorable_and_casefold(category) == "media",
         }
     }
 
@@ -1581,7 +1730,7 @@ impl RedirectPolicy {
     /// 同口径。保留 `<user>/` 会拼出 `/data/media/<user>/<user>/...`——readdir 枚举恒空、
     /// lookup 报「不是目录」（CI Test-flow 场景 4 共享宿主布局下映射目标直列失败的根因）。
     /// obb/其它用户段不会到这里：它们在 resolve_relative 与 readdir 都走直通分支。
-    fn normalized_full_storage_rel(&self, rel: &str) -> String {
+    pub(super) fn normalized_full_storage_rel(&self, rel: &str) -> String {
         let rel = rel.trim_matches('/');
         let rel = if self.view_lifted {
             self.lifted_view_rel(rel).unwrap_or(rel)
@@ -2541,13 +2690,81 @@ pub(super) fn fix_mapped_dir_metadata(path: &str, owner_uid: i32) {
     }
 }
 
+enum AndroidPrivateClass {
+    BarePrivateRoot {
+        has_ignorable: bool,
+    },
+    PrivatePackage {
+        owner_folded: String,
+        has_ignorable: bool,
+    },
+    SharedMedia,
+}
+
+fn classify_android_private_rel(relative: &str) -> Option<AndroidPrivateClass> {
+    let mut parts = relative.split('/').filter(|part| !part.is_empty());
+    let seg0 = parts.next()?;
+    if paths::strip_default_ignorable_and_casefold(seg0) != "android" {
+        return None;
+    }
+    let seg1 = parts.next()?;
+    let seg1_folded = paths::strip_default_ignorable_and_casefold(seg1);
+    match seg1_folded.as_str() {
+        "media" => Some(AndroidPrivateClass::SharedMedia),
+        "data" | "obb" => {
+            let mut has_ignorable = paths::has_default_ignorable_code_point(seg0)
+                || paths::has_default_ignorable_code_point(seg1);
+            match parts.next() {
+                None => Some(AndroidPrivateClass::BarePrivateRoot { has_ignorable }),
+                Some(seg2) => {
+                    has_ignorable |= paths::has_default_ignorable_code_point(seg2);
+                    let owner_folded = paths::strip_default_ignorable_and_casefold(seg2);
+                    Some(AndroidPrivateClass::PrivatePackage {
+                        owner_folded,
+                        has_ignorable,
+                    })
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 判断父目录（已剥 `<user>` 段）是否落在 `Android`、`Android/data` 或 `Android/obb`
+/// 私有隔离边界上：这些目录的子项不得走 `children_route_uniformly` 短路。
+fn is_android_private_boundary_parent_rel(relative: &str) -> bool {
+    let mut parts = relative.split('/').filter(|part| !part.is_empty());
+    let Some(seg0) = parts.next() else {
+        return false;
+    };
+    if paths::strip_default_ignorable_and_casefold(seg0) != "android" {
+        return false;
+    }
+    match (parts.next(), parts.next()) {
+        (None, _) => true,
+        (Some(seg1), None) => matches!(
+            paths::strip_default_ignorable_and_casefold(seg1).as_str(),
+            "data" | "obb"
+        ),
+        _ => false,
+    }
+}
+
 fn is_android_private_backend_path(path: &str, user_id: i32) -> bool {
     let root = paths::data_media_user_root_for_user(user_id);
     let Some(relative) = paths::relative_child_path(path, &root) else {
         return false;
     };
     let mut parts = relative.split('/').filter(|part| !part.is_empty());
-    parts.next() == Some("Android") && matches!(parts.next(), Some("data" | "media" | "obb"))
+    parts
+        .next()
+        .is_some_and(|seg0| paths::strip_default_ignorable_and_casefold(seg0) == "android")
+        && parts.next().is_some_and(|seg1| {
+            matches!(
+                paths::strip_default_ignorable_and_casefold(seg1).as_str(),
+                "data" | "media" | "obb"
+            )
+        })
 }
 
 fn is_android_private_package_root(path: &str, user_id: i32) -> bool {
@@ -2561,10 +2778,18 @@ fn is_android_private_package_root(path: &str, user_id: i32) -> bool {
 
 fn is_android_app_private_relative_path(relative: &str) -> bool {
     let mut parts = relative.split('/').filter(|part| !part.is_empty());
-    if parts.next() != Some("Android") {
+    if !parts
+        .next()
+        .is_some_and(|seg0| paths::strip_default_ignorable_and_casefold(seg0) == "android")
+    {
         return false;
     }
-    matches!(parts.next(), Some("data" | "media" | "obb"))
+    parts.next().is_some_and(|seg1| {
+        matches!(
+            paths::strip_default_ignorable_and_casefold(seg1).as_str(),
+            "data" | "media" | "obb"
+        )
+    })
 }
 
 // 判断相对路径是否属于走 private_real_root 的私有子树，包含 Android 目录节点自身。
@@ -2572,12 +2797,18 @@ fn is_android_app_private_relative_path(relative: &str) -> bool {
 // 异根而丢弃这三个子目录；Android 下的其余条目同源同分区，改根不影响可见性。
 fn is_android_private_storage_subtree_relative_path(relative: &str) -> bool {
     let mut parts = relative.split('/').filter(|part| !part.is_empty());
-    if parts.next() != Some("Android") {
+    if !parts
+        .next()
+        .is_some_and(|seg0| paths::strip_default_ignorable_and_casefold(seg0) == "android")
+    {
         return false;
     }
-    parts
-        .next()
-        .is_none_or(|second| matches!(second, "data" | "media" | "obb"))
+    parts.next().is_none_or(|second| {
+        matches!(
+            paths::strip_default_ignorable_and_casefold(second).as_str(),
+            "data" | "media" | "obb"
+        )
+    })
 }
 
 /// 判断相对路径是否是会话自有 `Android/media/<pkg>/` 下的 sqlite 数据库或边车文件。
@@ -2592,10 +2823,16 @@ fn is_own_media_sqlite_relative_path(relative: &str, package_name: &str) -> bool
         return false;
     }
     let mut parts = relative.split('/').filter(|part| !part.is_empty());
-    if parts.next() != Some("Android") {
+    if !parts
+        .next()
+        .is_some_and(|seg0| seg0.eq_ignore_ascii_case("Android"))
+    {
         return false;
     }
-    if parts.next() != Some("media") {
+    if !parts
+        .next()
+        .is_some_and(|seg1| seg1.eq_ignore_ascii_case("media"))
+    {
         return false;
     }
     parts
@@ -2612,8 +2849,18 @@ fn is_android_private_sqlite_relative_path(relative: &str) -> bool {
         return false;
     }
     let mut parts = relative.split('/').filter(|part| !part.is_empty());
-    if parts.next() != Some("Android") {
+    if !parts
+        .next()
+        .is_some_and(|seg0| seg0.eq_ignore_ascii_case("Android"))
+    {
         return false;
     }
-    matches!(parts.next(), Some("data" | "media" | "obb")) && parts.next().is_some()
+    parts
+        .next()
+        .is_some_and(|seg1| {
+            seg1.eq_ignore_ascii_case("data")
+                || seg1.eq_ignore_ascii_case("media")
+                || seg1.eq_ignore_ascii_case("obb")
+        })
+        && parts.next().is_some()
 }

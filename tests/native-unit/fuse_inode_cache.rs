@@ -1,11 +1,11 @@
 use super::{
-    ATTR_TTL, BackingTable, ENTRY_TTL, FuseRedirectFs, backing_flags_are_writable,
-    config::FuseRedirectConfig,
+    ATTR_TTL, BackingTable, CachedDirCandidates, DirEntryCandidate, ENTRY_TTL, FuseRedirectFs,
+    backing_flags_are_writable, config::FuseRedirectConfig, dir_candidate_cache_key,
     open_flags_exclude_passthrough,
     policy::{OperationKind, RedirectPolicy},
 };
-use fuser::FopenFlags;
-use std::time::Duration;
+use fuser::{FileType, FopenFlags};
+use std::time::{Duration, Instant};
 
 fn test_fuse_config() -> FuseRedirectConfig {
     FuseRedirectConfig {
@@ -18,6 +18,7 @@ fn test_fuse_config() -> FuseRedirectConfig {
         mount_root: Some("/storage/emulated/0".into()),
         real_root_override: None,
         is_file_monitor_enabled: false,
+        is_fuse_fix_enabled: true,
         allowed_real_paths: vec![],
         excluded_real_paths: vec![],
         sandboxed_paths: vec![],
@@ -156,14 +157,57 @@ fn backing_open_flags_classify_writable_and_append_passthrough_exclusion() {
 
     assert!(!open_flags_exclude_passthrough(libc::O_RDONLY));
     assert!(!open_flags_exclude_passthrough(libc::O_RDWR));
-    assert!(!open_flags_exclude_passthrough(
-        libc::O_CREAT | libc::O_WRONLY
-    ));
-    assert!(open_flags_exclude_passthrough(
-        libc::O_WRONLY | libc::O_APPEND
-    ));
+    assert!(!open_flags_exclude_passthrough(libc::O_CREAT | libc::O_WRONLY));
+    assert!(open_flags_exclude_passthrough(libc::O_WRONLY | libc::O_APPEND));
     assert!(open_flags_exclude_passthrough(libc::O_RDWR | libc::O_APPEND));
-    assert!(open_flags_exclude_passthrough(
-        libc::O_CREAT | libc::O_WRONLY | libc::O_APPEND
-    ));
+    assert!(open_flags_exclude_passthrough(libc::O_CREAT | libc::O_WRONLY | libc::O_APPEND));
+}
+
+#[test]
+fn dir_candidate_cache_isolates_entries_across_uids_and_policy_fingerprints() {
+    let mut cfg_a = test_fuse_config();
+    cfg_a.uid = 10564;
+    cfg_a.package_name = "com.example.alpha".into();
+    let policy_a = RedirectPolicy::new(cfg_a.clone()).unwrap();
+
+    let mut cfg_b = cfg_a.clone();
+    cfg_b.uid = 10565;
+    cfg_b.package_name = "com.example.beta".into();
+    let mut policy_b = RedirectPolicy::new(cfg_b).unwrap();
+    // 强制相同 fingerprint，独立验证 UID 隔离维度。
+    policy_b.fingerprint = policy_a.fingerprint;
+
+    let mut policy_a_reloaded = policy_a.clone();
+    policy_a_reloaded.fingerprint = policy_a.fingerprint.wrapping_add(1);
+
+    let fs = FuseRedirectFs::new(test_fuse_config()).unwrap();
+    let rel = "0/Android/data";
+    let key_a = dir_candidate_cache_key(&policy_a, rel);
+    let key_b = dir_candidate_cache_key(&policy_b, rel);
+    let key_a_reloaded = dir_candidate_cache_key(&policy_a_reloaded, rel);
+
+    assert_ne!(key_a, key_b);
+    assert_ne!(key_a, key_a_reloaded);
+
+    {
+        let mut state = fs.state.write().unwrap();
+        state.dir_candidate_cache.insert(
+            key_a.clone(),
+            CachedDirCandidates {
+                created_at: Instant::now(),
+                estimated_bytes: 128,
+                candidates: vec![DirEntryCandidate {
+                    rel: "0/Android/data/com.example.alpha".into(),
+                    kind: FileType::Directory,
+                    name: "com.example.alpha".into(),
+                }],
+                sources: Vec::new(),
+            },
+        );
+    }
+
+    let state = fs.state.read().unwrap();
+    assert!(state.dir_candidate_cache.contains_key(&key_a));
+    assert!(!state.dir_candidate_cache.contains_key(&key_b));
+    assert!(!state.dir_candidate_cache.contains_key(&key_a_reloaded));
 }

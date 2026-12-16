@@ -234,6 +234,7 @@ pub fn register_daemon_namespace_passthrough() -> bool {
         mount_root: Some(storage_root),
         real_root_override: None,
         is_file_monitor_enabled: false,
+        is_fuse_fix_enabled: true,
         allowed_real_paths: Vec::new(),
         excluded_real_paths: Vec::new(),
         sandboxed_paths: Vec::new(),

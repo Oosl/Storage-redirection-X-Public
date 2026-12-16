@@ -144,6 +144,7 @@ pub fn cleanup_all_mount_states() -> bool {
             is_monitor_only: false,
             storage_backend_mode: crate::config::StorageBackendMode::Namespace,
             is_file_monitor_enabled: false,
+            is_fuse_fix_enabled: true,
             config_version: 0,
             policy_fingerprint: 0,
         };

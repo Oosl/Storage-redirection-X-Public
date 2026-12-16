@@ -65,6 +65,7 @@ pub struct MountRequest {
     pub is_monitor_only: bool,
     pub storage_backend_mode: crate::config::StorageBackendMode,
     pub is_file_monitor_enabled: bool,
+    pub is_fuse_fix_enabled: bool,
     pub config_version: u64,
     pub policy_fingerprint: u64,
 }
@@ -87,6 +88,9 @@ impl crate::fuse_redirect::MountRequestFields for MountRequest {
     }
     fn is_file_monitor_enabled(&self) -> bool {
         self.is_file_monitor_enabled
+    }
+    fn is_fuse_fix_enabled(&self) -> bool {
+        self.is_fuse_fix_enabled
     }
     fn storage_backend_mode(&self) -> crate::config::StorageBackendMode {
         self.storage_backend_mode

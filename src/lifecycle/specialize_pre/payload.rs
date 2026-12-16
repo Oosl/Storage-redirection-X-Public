@@ -7,6 +7,7 @@ pub(super) struct CompanionMountRequest<'a> {
     pub(super) app_data_dir: &'a str,
     pub(super) storage_backend_mode: crate::config::StorageBackendMode,
     pub(super) is_file_monitor_enabled: bool,
+    pub(super) is_fuse_fix_enabled: bool,
     pub(super) redirect_target: &'a str,
     pub(super) allowed_real_paths: &'a [String],
     pub(super) excluded_real_paths: &'a [String],
@@ -37,6 +38,9 @@ impl crate::fuse_redirect::MountRequestFields for CompanionMountRequest<'_> {
     }
     fn is_file_monitor_enabled(&self) -> bool {
         self.is_file_monitor_enabled
+    }
+    fn is_fuse_fix_enabled(&self) -> bool {
+        self.is_fuse_fix_enabled
     }
     fn storage_backend_mode(&self) -> crate::config::StorageBackendMode {
         self.storage_backend_mode
@@ -81,6 +85,7 @@ pub(super) fn build_companion_request_payload(request: &CompanionMountRequest<'_
         "app_data_dir": request.app_data_dir,
         "storage_backend_mode": request.storage_backend_mode.as_str(),
         "file_monitor_enabled": request.is_file_monitor_enabled,
+        "fuse_fix_enabled": request.is_fuse_fix_enabled,
         "redirect_target": request.redirect_target,
         "allowed_real_paths": request.allowed_real_paths,
         "excluded_real_paths": request.excluded_real_paths,

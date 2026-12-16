@@ -265,9 +265,13 @@ bool IsAndroidPrivatePath(const std::string &path) {
   }
 
   pos = user_end + 1;
+  size_t end = path.size();
+  while (end > pos && path[end - 1] == '/') {
+    --end;
+  }
   for (const char *special : {"Android/data", "Android/obb"}) {
     const size_t length = strlen(special);
-    if (path.size() - pos != length)
+    if (end - pos != length)
       continue;
     if (strncasecmp(path.c_str() + pos, special, length) != 0)
       continue;
@@ -706,14 +710,8 @@ extern "C" void srx_fuse_fix_set_enabled(bool enabled) {
 
 extern "C" bool srx_fuse_fix_is_installed() {
   std::lock_guard lock(g_hook_mutex);
-  return g_fuse_fix_is_app_accessible_stub != nullptr ||
-         g_fuse_fix_is_package_owned_stub != nullptr ||
-         g_fuse_fix_is_bpf_backing_stub != nullptr ||
-         g_fuse_fix_should_open_with_fuse_stub != nullptr ||
-         g_fuse_fix_reply_open_stub != nullptr ||
-         g_fuse_fix_reply_create_stub != nullptr ||
-         g_fuse_fix_passthrough_enable_stub != nullptr ||
-         g_fuse_fix_passthrough_open_stub != nullptr;
+  // 必须确认核心防绕过 hook 已装上，避免仅 reply/passthrough 兼容槽就绪时误判已安装。
+  return g_fuse_fix_is_app_accessible_stub != nullptr;
 }
 
 extern "C" bool srx_fuse_fix_equals_ignore_case(std::string_view lhs,

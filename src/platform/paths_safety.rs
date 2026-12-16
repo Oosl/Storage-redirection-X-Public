@@ -185,3 +185,56 @@ pub fn is_sqlite_sidecar_path(path: &str) -> bool {
 pub fn is_sqlite_database_path(path: &str) -> bool {
     is_sqlite_database_or_sidecar_path(path) && !is_sqlite_sidecar_path(path)
 }
+
+/// 判断字符是否属于 Unicode `Default_Ignorable_Code_Point`（与 Linux f2fs/ext4
+/// casefold 与 `native/srx_lsplant_bridge.cpp` 保持同一码点表）。
+///
+/// 内核 casefold 在路径查找时会自动剔除这些零宽/不可见控制码点，若用户态策略层
+/// 不按同一口径归一化，应用只需在 `Android/data` 或包名中插入 `\u200B`/`\u200D`
+/// 等码点即可绕过私有目录隔离。
+pub fn is_default_ignorable_code_point(ch: char) -> bool {
+    let cp = ch as u32;
+    cp == 0x00AD
+        || cp == 0x034F
+        || cp == 0x061C
+        || (0x115F..=0x1160).contains(&cp)
+        || (0x17B4..=0x17B5).contains(&cp)
+        || (0x180B..=0x180E).contains(&cp)
+        || (0x200B..=0x200F).contains(&cp)
+        || (0x202A..=0x202E).contains(&cp)
+        || (0x2060..=0x206F).contains(&cp)
+        || cp == 0x3164
+        || (0xFE00..=0xFE0F).contains(&cp)
+        || cp == 0xFEFF
+        || cp == 0xFFA0
+        || (0xFFF0..=0xFFF8).contains(&cp)
+        || (0x1BCA0..=0x1BCA3).contains(&cp)
+        || (0x1D173..=0x1D17A).contains(&cp)
+        || (0xE0000..=0xE0FFF).contains(&cp)
+}
+
+/// 快速判断字符串是否包含任何 Unicode 默认可忽略码点。
+///
+/// 所有默认可忽略码点均在非 ASCII 区间，纯 ASCII 路径直接 O(1) 短路返回 `false`。
+pub fn has_default_ignorable_code_point(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(is_default_ignorable_code_point)
+}
+
+/// 剔除 Unicode 默认可忽略码点并执行与内核 casefold 对齐的大小写折叠。
+///
+/// 除 ASCII 大小写外，同步折叠可映射到 ASCII 包名/目录字符的两个 Unicode 码点：
+/// `U+017F`（`ſ` → `s`）与 `U+212A`（`K` → `k`），防止利用非 ASCII 折叠绕过校验。
+pub fn strip_default_ignorable_and_casefold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if is_default_ignorable_code_point(ch) {
+            continue;
+        }
+        match ch {
+            '\u{017F}' => out.push('s'),
+            '\u{212A}' => out.push('k'),
+            _ => out.push(ch.to_ascii_lowercase()),
+        }
+    }
+    out
+}

@@ -9,6 +9,7 @@ pub struct CompanionMountRequest {
     pub app_data_dir: String,
     pub storage_backend_mode: crate::config::StorageBackendMode,
     pub is_file_monitor_enabled: bool,
+    pub is_fuse_fix_enabled: bool,
     pub redirect_target: String,
     pub allowed_real_paths: Vec<String>,
     pub excluded_real_paths: Vec<String>,
@@ -49,6 +50,9 @@ impl crate::fuse_redirect::MountRequestFields for CompanionMountRequest {
     }
     fn is_file_monitor_enabled(&self) -> bool {
         self.is_file_monitor_enabled
+    }
+    fn is_fuse_fix_enabled(&self) -> bool {
+        self.is_fuse_fix_enabled
     }
     fn storage_backend_mode(&self) -> crate::config::StorageBackendMode {
         self.storage_backend_mode
@@ -110,6 +114,10 @@ pub fn parse_companion_mount_request(payload: &str) -> Result<CompanionMountRequ
         .get("file_monitor_enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    request.is_fuse_fix_enabled = value
+        .get("fuse_fix_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     request.redirect_target = value
         .get("redirect_target")
         .and_then(|v| v.as_str())

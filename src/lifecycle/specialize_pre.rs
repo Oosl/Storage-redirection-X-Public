@@ -637,6 +637,7 @@ impl RuntimeFlow {
             app_data_dir: &self.app_data_dir,
             storage_backend_mode,
             is_file_monitor_enabled,
+            is_fuse_fix_enabled: config.is_fuse_fix_enabled(),
             redirect_target: &redirect_base,
             allowed_real_paths: &allowed_real_paths,
             excluded_real_paths: &excluded_real_paths,
@@ -834,18 +835,22 @@ impl RuntimeFlow {
         }
 
         self.is_system_writer_boot_lite = self.is_system_writer_hook_redirect;
-        if self.should_install_fuse_fix {
+        // Android 17（API 37）及以上 daemon 不会在开机后重启 MediaProvider，必须保留
+        // `should_install_fuse_fix` 与模块常驻，让 post 阶段先登记 `TARGET_ENABLED`，
+        // 由 `fuse_fix.rs` 在 `boot_completed` 后的首个触发点完成懒安装。
+        if self.should_install_fuse_fix && platform::android_api_level() < 37 {
             self.should_install_fuse_fix = false;
             self.should_keep_module_loaded = false;
         }
         mark_media_hook_deferred();
         log::warn!(
-            "writer boot extras deferred until boot_completed pkg={} uid={} redirect_hook={} boot_lite={} fuse_fix={}",
+            "writer boot extras deferred until boot_completed pkg={} uid={} redirect_hook={} boot_lite={} fuse_fix={} fuse_fix_armed={}",
             self.package_name,
             self.app_uid,
             self.is_system_writer_hook_redirect,
             self.is_system_writer_boot_lite,
-            writer_context.should_install_fuse_fix
+            writer_context.should_install_fuse_fix,
+            self.should_install_fuse_fix
         );
     }
 }

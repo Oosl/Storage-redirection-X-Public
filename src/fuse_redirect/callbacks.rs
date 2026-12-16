@@ -572,14 +572,22 @@ impl Filesystem for FuseRedirectFs {
                 reply.error(Errno::ENOENT);
                 return;
             };
+            // 对齐原生 MediaProvider 对裸 `Android/data` / `Android/obb` 的目录列举权限：
+            // 零宽变体已在上方 `backend_for_relative` 以 ENOENT 拒绝；干净路径在未配置
+            // 显式放行规则时返回 EACCES，避免宿主以 root 枚举 f2fs 暴露全部包名。
+            if policy.should_deny_bare_private_root_dir_access(&rel) {
+                reply.error(Errno::EACCES);
+                return;
+            }
             if !backend.path.is_dir() && !policy.is_virtual_dir(&rel) {
                 reply.error(Errno::ENOTDIR);
                 return;
             }
+            let cache_key = super::dir_candidate_cache_key(&policy, &rel);
             let cache_lock_started = track_dir_perf.then(Instant::now);
             let cached = {
                 let state = self.state.read().unwrap_or_else(|err| err.into_inner());
-                state.dir_candidate_cache.get(&rel).map(|cached| {
+                state.dir_candidate_cache.get(&cache_key).map(|cached| {
                     (
                         cached.created_at,
                         cached.candidates.clone(),
@@ -655,7 +663,7 @@ impl Filesystem for FuseRedirectFs {
             if !from_cache {
                 let estimated_bytes =
                     estimate_cached_dir_candidates_bytes(&rel, &candidates, &sources);
-                if let Some(previous) = state.dir_candidate_cache.remove(&rel) {
+                if let Some(previous) = state.dir_candidate_cache.remove(&cache_key) {
                     state.dir_candidate_cache_bytes = state
                         .dir_candidate_cache_bytes
                         .saturating_sub(previous.estimated_bytes);
@@ -696,7 +704,7 @@ impl Filesystem for FuseRedirectFs {
                         .dir_candidate_cache_bytes
                         .saturating_add(estimated_bytes);
                     state.dir_candidate_cache.insert(
-                        rel,
+                        cache_key,
                         CachedDirCandidates {
                             created_at: Instant::now(),
                             estimated_bytes,
@@ -2177,6 +2185,14 @@ impl Filesystem for FuseRedirectFs {
             reply.error(Errno::EACCES);
             return;
         }
+        // 宿主进程以 uid=0 调用底层 libc::access，会对 mode=2771 的裸 `Android/data` /
+        // `Android/obb` 误报 R_OK/W_OK=0；显式按普通应用权限返回 EACCES（F_OK/X_OK 维持放行）。
+        if (mask.contains(AccessFlags::R_OK) || mask.contains(AccessFlags::W_OK))
+            && policy.should_deny_bare_private_root_dir_access(&backend.rel)
+        {
+            reply.error(Errno::EACCES);
+            return;
+        }
         let c_path = match cstring_path(&backend.path) {
             Ok(path) => path,
             Err(errno) => {
@@ -2418,7 +2434,7 @@ fn append_backend_dir_entries(
             // 可能相等，因此这条放宽不会让重定向侧条目被误判为真实侧后端。
             paths_eq(&item.path(), &child_backend.path)
                 || policy.is_real_backend_path_for_storage_rel(
-                    &policy.full_storage_rel(&child_rel),
+                    &policy.normalized_full_storage_rel(&child_rel),
                     &item.path(),
                 )
         };

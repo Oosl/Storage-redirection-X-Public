@@ -2087,6 +2087,7 @@ fn build_request(
             snapshot.storage_backend_mode
         },
         is_file_monitor_enabled: snapshot.is_file_monitor_enabled,
+        is_fuse_fix_enabled: snapshot.is_fuse_fix_enabled,
         config_version,
         policy_fingerprint: 0,
     };

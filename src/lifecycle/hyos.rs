@@ -113,6 +113,7 @@ pub(super) fn apply_for_caller(
         app_data_dir: format!("/data/user/{user}/{package}"),
         storage_backend_mode: StorageBackendMode::Auto,
         is_file_monitor_enabled: config.is_file_monitor_enabled(),
+        is_fuse_fix_enabled: config.is_fuse_fix_enabled(),
         redirect_target: if monitor_only {
             paths::storage_user_root_for_user(user)
         } else {

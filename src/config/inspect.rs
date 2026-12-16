@@ -82,6 +82,7 @@ impl SettingsHub {
             },
             storage_backend_mode: state.storage_backend_mode,
             is_file_monitor_enabled: state.is_file_monitor_enabled,
+            is_fuse_fix_enabled: state.is_fuse_fix_enabled,
         };
         drop(state);
         snapshot

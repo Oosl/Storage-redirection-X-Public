@@ -157,6 +157,10 @@ impl FuseCapabilitySnapshot {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 单个 FUSE 会话的完整策略配置。
 ///
 /// 支持序列化：宿主共享会话的按 uid 策略在 daemon 侧构造，经控制通道以 JSON 送到持有会话的
@@ -172,6 +176,8 @@ pub struct FuseRedirectConfig {
     pub mount_root: Option<String>,
     pub real_root_override: Option<String>,
     pub is_file_monitor_enabled: bool,
+    #[serde(default = "default_true")]
+    pub is_fuse_fix_enabled: bool,
     pub allowed_real_paths: Vec<String>,
     pub excluded_real_paths: Vec<String>,
     pub sandboxed_paths: Vec<String>,
@@ -216,6 +222,7 @@ pub trait MountRequestFields {
     fn app_data_dir(&self) -> &str;
     fn redirect_target(&self) -> &str;
     fn is_file_monitor_enabled(&self) -> bool;
+    fn is_fuse_fix_enabled(&self) -> bool;
     fn storage_backend_mode(&self) -> StorageBackendMode;
     fn allowed_real_paths(&self) -> &[String];
     fn excluded_real_paths(&self) -> &[String];
@@ -242,6 +249,7 @@ pub fn fuse_config_from_request<R: MountRequestFields + ?Sized>(
         mount_root,
         real_root_override,
         is_file_monitor_enabled: request.is_file_monitor_enabled(),
+        is_fuse_fix_enabled: request.is_fuse_fix_enabled(),
         allowed_real_paths: request.allowed_real_paths().to_vec(),
         excluded_real_paths: request.excluded_real_paths().to_vec(),
         sandboxed_paths: request.sandboxed_paths().to_vec(),

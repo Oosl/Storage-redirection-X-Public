@@ -36,6 +36,7 @@ static COMPARE_HOOKS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static COMPARE_HOOKS_REFRESHED: AtomicBool = AtomicBool::new(false);
 static COMPARE_HOOKS_PATCHED_DIRECT: AtomicBool = AtomicBool::new(false);
 static DISABLED_LOGGED: AtomicBool = AtomicBool::new(false);
+static PRE_BOOT_DEFER_LOGGED: AtomicBool = AtomicBool::new(false);
 static LAST_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(true);
 static TARGET_ENABLED: AtomicBool = AtomicBool::new(false);
 static TARGET_PACKAGE: RwLock<String> = RwLock::new(String::new());
@@ -218,6 +219,19 @@ fn install_target_if_enabled() {
         INSTALL_ATTEMPTED.store(false, Ordering::Release);
         return;
     }
+    if should_defer_pre_boot_install(
+        crate::platform::android_api_level(),
+        crate::platform::is_boot_completed(),
+        native_probe.as_deref(),
+    ) {
+        if !PRE_BOOT_DEFER_LOGGED.swap(true, Ordering::Relaxed) {
+            log::info!(
+                "fuse fix deferred until boot_completed api={}",
+                crate::platform::android_api_level()
+            );
+        }
+        return;
+    }
     if !enabled && !DISABLED_LOGGED.swap(true, Ordering::Relaxed) {
         log::info!(
             "zero-width fuse fix disabled; media fuse compatibility hooks remain installable installed={}",
@@ -357,15 +371,18 @@ fn install_target_if_enabled() {
             native_probe.is_none(),
         )
     };
-    if installed > 0 {
+    // SAFETY: 此无参查询只读取 native bridge 内部的 hook 槽位状态。
+    let core_installed = unsafe { srx_fuse_fix_is_installed() };
+    if should_mark_install_complete(installed, core_installed, native_probe.as_deref()) {
         let package_name = TARGET_PACKAGE
             .read()
             .unwrap_or_else(|err| err.into_inner())
             .clone();
         log::info!(
-            "fuse fix installed pkg={} hooks={} app_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} process_wide_fallback={}",
+            "fuse fix installed pkg={} hooks={} core_installed={} app_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} process_wide_fallback={}",
             package_name,
             installed,
+            core_installed,
             !is_app_accessible_path.is_null(),
             !is_package_owned_path.is_null(),
             !is_bpf_backing_path.is_null(),
@@ -380,7 +397,8 @@ fn install_target_if_enabled() {
         INSTALL_ATTEMPTED.store(false, Ordering::Release);
         RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
         log::warn!(
-            "fuse fix install failed app_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} rc={}",
+            "fuse fix install incomplete core_installed={} app_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} rc={}",
+            core_installed,
             !is_app_accessible_path.is_null(),
             !is_package_owned_path.is_null(),
             !is_bpf_backing_path.is_null(),
@@ -392,6 +410,26 @@ fn install_target_if_enabled() {
             installed
         );
     }
+}
+
+/// Android 17（API 37）及以上在开机未完成前延迟安装 native fuse_fix，
+/// 提前返回且不消耗 `RETRY_COUNT` 预算，待 `boot_completed` 后由运行期触发懒安装。
+fn should_defer_pre_boot_install(
+    api_level: i32,
+    is_boot_completed: bool,
+    native_probe: Option<&str>,
+) -> bool {
+    api_level >= 37 && !is_boot_completed && native_probe.is_none()
+}
+
+/// 仅当核心 `is_app_accessible_path` hook 已安装（或诊断档 `extended` 显式关闭核心 hook
+/// 且扩展槽位安装成功）时，才保留 `INSTALL_ATTEMPTED = true` 停止重试。
+fn should_mark_install_complete(
+    installed_hooks: i32,
+    core_installed: bool,
+    native_probe: Option<&str>,
+) -> bool {
+    core_installed || (installed_hooks > 0 && native_probe == Some("extended"))
 }
 
 fn find_any(elf: &ElfImg, symbols: &[&str]) -> *mut c_void {
