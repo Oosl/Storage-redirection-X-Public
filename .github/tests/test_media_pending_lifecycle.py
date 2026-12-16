@@ -361,22 +361,26 @@ class MediaDirectoryScopeTest(unittest.TestCase):
 class FuseBackingLifetimeTest(unittest.TestCase):
     def test_both_reply_paths_retain_registration_until_release(self):
         source = read_fuse_redirect_core()
-        self.assertIn("backings: HashMap<(u64, u64), RegisteredBacking>", source)
+        self.assertIn("backings: BackingTable<fuser::BackingId>", source)
+        acquire = function_body(source, "fn acquire(")
+        self.assertIn("self.entries.entry(key)", acquire)
+        self.assertIn("backing.handles += 1", acquire)
+        table_release = function_body(source, "pub(super) fn release(")
+        self.assertIn("backing.handles -= 1", table_release)
+        self.assertIn("if backing.handles == 0", table_release)
+        self.assertIn("self.entries.remove(&key)", table_release)
         registration = function_body(source, "fn backing_for_open_file(")
-        self.assertIn("(metadata.dev(), metadata.ino())", registration)
-        self.assertIn("state.backings.entry(key)", registration)
-        self.assertIn("backing.handles += 1", registration)
+        self.assertIn("(metadata.dev(), metadata.ino(), is_writable)", registration)
+        self.assertIn("state.backings.acquire(key, register)", registration)
         self.assertIn("open_file.backing_key = Some(key)", registration)
         for signature, reply in (("fn open(", "reply.opened_passthrough"), ("fn create(", "reply.created_passthrough")):
             body = function_body(source, signature)
             self.assertIn("backing_key: None", body)
-            self.assertIn("self.backing_for_open_file(fh, &file, || reply.open_backing(&file))", body)
+            self.assertIn("self.backing_for_open_file(fh, &file, is_writable, || reply.open_backing(&file))", body)
             self.assertLess(body.index("self.backing_for_open_file("), body.index(reply))
-        release = function_body(source, "fn release(")
+        release = function_body(source, "\n    fn release(\n        &self,")
         self.assertIn("state.files.remove", release)
-        self.assertIn("backing.handles -= 1", release)
-        self.assertIn("if backing.handles == 0", release)
-        self.assertIn("state.backings.remove(&key)", release)
+        self.assertIn("state.backings.release(key)", release)
 
 
 if __name__ == "__main__":
