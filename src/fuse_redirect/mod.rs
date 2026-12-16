@@ -48,13 +48,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-/// attr 有效期：与原生 MP FuseDaemon 对齐（10s）。writeback 回写模式下内核在
-/// 本地维护 inode 的 i_size，应用轮询 stat 命中未过期的内核缓存时拿到的是
-/// 真实尺寸；TTL 过短（旧值 250ms）会让每次轮询穿透到后端 lstat，读到回刷
-/// 滞后的旧尺寸——QQ 相机录制即因此读到 size=0/截断值而判「录制异常」。
-const ATTR_TTL: Duration = Duration::from_secs(10);
+/// attr 有效期：取 0（每次 stat/getattr 都向后端核对真实元数据）。
+/// 共享宿主 FUSE 与 MediaProvider 直连 f2fs 共用同一批底层文件（如相机 `.pending-*.jpg`）；
+/// 禁用 `FUSE_WRITEBACK_CACHE` 后，宿主侧直通与写穿都会即时落盘更新后端 `i_size`，不再
+/// 存在回写滞后导致的 `lstat` 截断视图，同时可确保外部 f2fs 写入的新尺寸立即对应用可见。
+pub(super) const ATTR_TTL: Duration = Duration::ZERO;
 /// entry 有效期：与原生一致取 0（不缓存查找结果，负查询亦不缓存）。
-const ENTRY_TTL: Duration = Duration::ZERO;
+pub(super) const ENTRY_TTL: Duration = Duration::ZERO;
 const ROOT_INO: u64 = 1;
 const MAX_READ_SIZE: usize = 256 * 1024;
 
@@ -100,10 +100,9 @@ struct FuseRedirectFs {
     state: RwLock<FuseState>,
     perf: FusePerfStats,
     passthrough_enabled: AtomicBool,
-    /// 会话是否协商了 FUSE_WRITEBACK_CACHE：写进内核页缓存、延迟回刷后端。
-    /// 决定文件 open/create 应答是否必须携带 FOPEN_KEEP_CACHE——缺失时内核在
-    /// 每次 open 都失效该 inode 页缓存，第二个 fd 读正在写的文件会经 GETATTR
-    /// 取到回刷滞后的后端 size（截断视图），读方（如录制 I 帧提取）据此判坏。
+    /// 会话是否协商了 FUSE_WRITEBACK_CACHE。
+    /// 当前因共享宿主与 MediaProvider 直写 f2fs 共用底层 inode 而保持关闭，避免内核把
+    /// `STATX_SIZE` 钉在旧缓存上屏蔽外部写入，同时防止与 Linux 6.12 `FUSE_PASSTHROUGH` 冲突。
     writeback_enabled: AtomicBool,
 }
 
@@ -129,7 +128,7 @@ struct FuseState {
     lookup_counts: HashMap<u64, u64>,
     dir_entry_refs: HashMap<u64, u64>,
     files: HashMap<u64, OpenFile>,
-    backings: HashMap<(u64, u64), RegisteredBacking>,
+    backings: BackingTable<fuser::BackingId>,
     dirs: HashMap<u64, Arc<[DirEntry]>>,
     dir_candidate_cache: HashMap<String, CachedDirCandidates>,
     dir_candidate_cache_bytes: usize,
@@ -242,7 +241,7 @@ struct OpenFile {
     public_uid: Option<u32>,
     backend: Arc<BackendPath>,
     file: Arc<File>,
-    backing_key: Option<(u64, u64)>,
+    backing_key: Option<BackingKey>,
 }
 
 impl OpenFile {
@@ -257,9 +256,71 @@ impl OpenFile {
     }
 }
 
-struct RegisteredBacking {
-    id: Arc<fuser::BackingId>,
+/// passthrough backing 复用键：`(dev, ino, is_writable)`。
+/// 同一后端 inode 并发存在只读与可写句柄时必须隔离注册，否则先开的 `O_RDONLY` backing
+/// 被后续 `O_RDWR`/`O_WRONLY` 复用会让内核直通写直接以 `EBADF` 失败。
+pub(super) type BackingKey = (u64, u64, bool);
+
+struct RegisteredBacking<T = fuser::BackingId> {
+    id: Arc<T>,
     handles: usize,
+}
+
+struct BackingTable<T = fuser::BackingId> {
+    entries: HashMap<BackingKey, RegisteredBacking<T>>,
+}
+
+impl<T> Default for BackingTable<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<T> BackingTable<T> {
+    fn acquire(
+        &mut self,
+        key: BackingKey,
+        register: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<Arc<T>> {
+        let backing = match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(RegisteredBacking {
+                id: Arc::new(register()?),
+                handles: 0,
+            }),
+        };
+        backing.handles += 1;
+        Ok(Arc::clone(&backing.id))
+    }
+
+    pub(super) fn release(&mut self, key: BackingKey) {
+        if let Some(backing) = self.entries.get_mut(&key) {
+            backing.handles -= 1;
+            if backing.handles == 0 {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// 判定打开标志对应的后端 fd 是否具备写权限，与 [`FuseRedirectFs::open_backend_file`] 保持一致。
+/// `O_CREAT | O_RDONLY` 仍以只读打开，`O_PATH` 不具备读写语义，两者都不得归入可写 backing。
+pub(super) fn backing_flags_are_writable(flags: i32) -> bool {
+    flags & libc::O_PATH == 0 && flags & libc::O_ACCMODE != libc::O_RDONLY
+}
+
+/// 判定打开标志是否应排除 passthrough。
+/// `open_backend_file` 为适配 userspace `pwrite` 会剥离 `O_APPEND`，因此带 `O_APPEND` 的
+/// 句柄不走 passthrough，避免内核直通路径丢失后端追加语义。
+pub(super) fn open_flags_exclude_passthrough(flags: i32) -> bool {
+    flags & libc::O_APPEND != 0
 }
 
 #[derive(Clone)]
@@ -480,7 +541,7 @@ impl FuseRedirectFs {
                 lookup_counts: HashMap::new(),
                 dir_entry_refs: HashMap::new(),
                 files: HashMap::new(),
-                backings: HashMap::new(),
+                backings: BackingTable::default(),
                 dirs: HashMap::new(),
                 dir_candidate_cache: HashMap::new(),
                 dir_candidate_cache_bytes: 0,
@@ -491,11 +552,8 @@ impl FuseRedirectFs {
         })
     }
 
-    /// 文件 open/create 应答的 FOPEN 标志：writeback 回写模式下必须携带
-    /// FOPEN_KEEP_CACHE。缺失时内核每次 open 都失效该 inode 的页缓存，第二个
-    /// fd 读「正在写的文件」会经 GETATTR 取到回刷滞后的后端 size（截断视图），
-    /// 例如录制中 I 帧提取管线打开 growing mp4 直接判坏。与 passthrough open
-    /// 应答（恒带 KEEP_CACHE）保持一致。
+    /// 非 passthrough 文件 open/create 应答的 FOPEN 标志。
+    /// 禁用 writeback 后返回空标志，使内核在每次 open 时失效旧页缓存，避免双视图下读到陈旧数据。
     pub(super) fn file_open_flags(&self) -> FopenFlags {
         if self.writeback_enabled.load(Ordering::Relaxed) {
             FopenFlags::FOPEN_KEEP_CACHE
@@ -504,28 +562,28 @@ impl FuseRedirectFs {
         }
     }
 
-    // 同一后端 inode 的并存句柄复用注册，直到最后一个 release 才注销。
+    /// passthrough 文件 open/create 应答的 FOPEN 标志（`FOPEN_PASSTHROUGH` 由 fuser 补齐）。
+    /// 不携带 `FOPEN_KEEP_CACHE`：既符合 Linux 6.12 `FOPEN_PASSTHROUGH_MASK` 约束，
+    /// 也避免跨 MediaProvider/FUSE 双视图打开时保留过期缓存。
+    pub(super) fn passthrough_open_flags() -> FopenFlags {
+        FopenFlags::empty()
+    }
+
+    // 同一后端 inode 且读写权限一致的并存句柄复用注册，直到最后一个 release 才注销。
     fn backing_for_open_file(
         &self,
         fh: u64,
         file: &File,
+        is_writable: bool,
         register: impl FnOnce() -> std::io::Result<fuser::BackingId>,
     ) -> std::io::Result<Arc<fuser::BackingId>> {
         let metadata = file.metadata()?;
-        let key = (metadata.dev(), metadata.ino());
+        let key: BackingKey = (metadata.dev(), metadata.ino(), is_writable);
         let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
         if !state.files.contains_key(&fh) {
             return Err(std::io::Error::from_raw_os_error(libc::EBADF));
         }
-        let backing = match state.backings.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(RegisteredBacking {
-                id: Arc::new(register()?),
-                handles: 0,
-            }),
-        };
-        backing.handles += 1;
-        let id = Arc::clone(&backing.id);
+        let id = state.backings.acquire(key, register)?;
         if let Some(open_file) = state.files.get_mut(&fh) {
             open_file.backing_key = Some(key);
         }
@@ -1199,7 +1257,7 @@ impl FuseRedirectFs {
         // daemon 以自身权限打开 backend，写意图一律升级为 O_RDWR；O_PATH 打开保持
         // 原样（其 fd 不可读写是内核语义，升级反而破坏路径探测）。
         let mut backend_flags = flags | libc::O_CLOEXEC;
-        if backend_flags & libc::O_PATH == 0 && backend_flags & libc::O_ACCMODE != libc::O_RDONLY {
+        if backing_flags_are_writable(backend_flags) {
             backend_flags = (backend_flags & !libc::O_ACCMODE) | libc::O_RDWR;
         }
         // 后端绝不能带 O_APPEND：FUSE WRITE 请求携带的是内核算好的绝对偏移（writeback

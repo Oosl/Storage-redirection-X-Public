@@ -21,7 +21,8 @@ use super::{
     ATTR_TTL, CachedDirCandidates, DIR_CANDIDATE_CACHE_TTL, DirEntry, DirEntryCandidate,
     DirectorySourceSignature, DirectorySourceState, ENTRY_TTL, FUSE_READ_BUFFER, FuseRedirectFs,
     FuseState, MAX_READ_SIZE, MEDIA_RW_GID, MEDIA_RW_UID, NewEntryRoute, OpenFile, ROOT_INO,
-    estimate_cached_dir_candidates_bytes,
+    backing_flags_are_writable, estimate_cached_dir_candidates_bytes,
+    open_flags_exclude_passthrough,
 };
 use crate::platform::paths;
 use fuser::{
@@ -366,13 +367,14 @@ impl Filesystem for FuseRedirectFs {
         // 各被写满 1 MiB，常驻合计 16.5MB——这是宿主 RES 的主要来源。
         // 大块 I/O 由 writeback 缓存与 passthrough 直通承担，不依赖这个值。
         let max_write_enabled = config.set_max_write(128 * 1024).is_ok();
-        // 内核写回缓存：小块写先落内核页缓存、按大块回传，砍掉每请求同步往返。
-        // 真机 2026-10-15：同步往返模式下 4K 写 6.9MB/s（每请求 ~550μs），远低于系统
-        // FUSE 的 353MB/s。注意 writeback_cache 不是 legacy mount data 选项（传了会
-        // EINVAL），只能在 INIT 应答里请求 FUSE_WRITEBACK_CACHE 能力位。
-        let writeback_enabled = config
-            .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
-            .is_ok();
+        // 禁用 FUSE_WRITEBACK_CACHE：MediaProvider 侧直连 f2fs 写入（如相机 `.pending-*.jpg`），
+        // 与本宿主 FUSE 共用同一批底层 inode。Linux 6.12 在 `fc->writeback_cache` 开启时，
+        // `fuse_get_cache_mask()` 会把 `STATX_SIZE` 置入缓存掩码，导致 `LOOKUP`/`GETATTR`
+        // 永远不刷新内核 `inode->i_size`——外部直写完成后，宿主视图仍停留在 0 字节或半张
+        // JPEG，致使相机活体照片拼装覆盖原图或截断图像。同时 Linux 6.12 上游也会在
+        // `FUSE_WRITEBACK_CACHE` 开启时拒绝 `FUSE_PASSTHROUGH`。关闭回写后，数据面由
+        // `FUSE_PASSTHROUGH` 承担原生吞吐，非直通路径回退写穿（每次写即时更新后端 `i_size`）。
+        let writeback_enabled = false;
         // passthrough 必须在 INIT 应答里申请能力位，否则内核拒绝所有 backing 注册，
         // open_backing 首败即触发会话级关闭，数据面永远走 daemon 往返（真机 2026-10-15：
         // 大文件 1.9GB 写期间宿主会话 daemon CPU 124%，487MB/s 封顶；内核直通后大 IO
@@ -929,16 +931,22 @@ impl Filesystem for FuseRedirectFs {
                 self.requester_attribution(req, &policy).as_ref(),
             );
         }
-        // SQLite 家族禁止 passthrough：passthrough backing fd 上的 write/ftruncate
-        // 绕过宿主直落 f2fs，不更新 FUSE inode 的 size；只排 `-shm` 会让 `.db`/`-wal`
-        // 与另一条通道各持一代缓存，SQLite 读到旧 size 后判损坏并删库。
+        // SQLite 家族与 O_APPEND 禁止 passthrough：
+        // 1) passthrough backing fd 上的 write/ftruncate 绕过宿主直落 f2fs，不更新 FUSE
+        //    inode 的 size；SQLite 跨通道读到旧 size 会判损坏并删库；
+        // 2) `open_backend_file` 为了 userspace `pwrite` 剥离了 `O_APPEND`，追加打开走
+        //    passthrough 会丢失后端追加语义。
         let passthrough_excluded = media_sqlite_userspace_only
-            || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
+            || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel)
+            || open_flags_exclude_passthrough(flags.0);
+        let is_writable = backing_flags_are_writable(open_flags);
         if self.passthrough_enabled.load(Ordering::Relaxed) && !passthrough_excluded {
-            match self.backing_for_open_file(fh, &file, || reply.open_backing(&file)) {
-                Ok(backing) => {
-                    reply.opened_passthrough(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE, &backing)
-                }
+            match self.backing_for_open_file(fh, &file, is_writable, || reply.open_backing(&file)) {
+                Ok(backing) => reply.opened_passthrough(
+                    FileHandle(fh),
+                    Self::passthrough_open_flags(),
+                    &backing,
+                ),
                 Err(error) => {
                     self.passthrough_enabled.store(false, Ordering::Relaxed);
                     log::debug!(
@@ -1083,12 +1091,8 @@ impl Filesystem for FuseRedirectFs {
         let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
         if let Some(open_file) = state.files.remove(&fh.into())
             && let Some(key) = open_file.backing_key
-            && let Some(backing) = state.backings.get_mut(&key)
         {
-            backing.handles -= 1;
-            if backing.handles == 0 {
-                state.backings.remove(&key);
-            }
+            state.backings.release(key);
         }
         reply.ok();
     }
@@ -1649,19 +1653,22 @@ impl Filesystem for FuseRedirectFs {
             fh
         };
         policy.emit_monitor_create(&backend, self.requester_attribution(req, &policy).as_ref());
-        // 与 open 同理：新建的 SQLite 主库/边车也不得给 passthrough backing，否则
-        // 首个写操作就把 inode 交回内核直通，另一条通道再次读到旧 size。
+        // 与 open 同理：新建的 SQLite 主库/边车及 O_APPEND 句柄不得给 passthrough backing，
+        // 同时按实际 `flags` 判定只读/可写（`O_CREAT | O_RDONLY` 仍为只读 fd），且应答使用
+        // `ENTRY_TTL`（0）保持 entry_valid/attr_valid 均为 0。
         let passthrough_excluded = media_sqlite_userspace_only
-            || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
+            || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel)
+            || open_flags_exclude_passthrough(flags);
+        let is_writable = backing_flags_are_writable(flags);
         if self.passthrough_enabled.load(Ordering::Relaxed) && !passthrough_excluded {
-            match self.backing_for_open_file(fh, &file, || reply.open_backing(&file)) {
+            match self.backing_for_open_file(fh, &file, is_writable, || reply.open_backing(&file)) {
                 Ok(backing) => {
                     reply.created_passthrough(
-                        &ATTR_TTL,
+                        &ENTRY_TTL,
                         &attr,
                         Generation(0),
                         FileHandle(fh),
-                        self.file_open_flags(),
+                        Self::passthrough_open_flags(),
                         &backing,
                     );
                 }
@@ -1674,7 +1681,7 @@ impl Filesystem for FuseRedirectFs {
                         error
                     );
                     reply.created(
-                        &ATTR_TTL,
+                        &ENTRY_TTL,
                         &attr,
                         Generation(0),
                         FileHandle(fh),
@@ -1684,7 +1691,7 @@ impl Filesystem for FuseRedirectFs {
             }
         } else {
             reply.created(
-                &ATTR_TTL,
+                &ENTRY_TTL,
                 &attr,
                 Generation(0),
                 FileHandle(fh),
